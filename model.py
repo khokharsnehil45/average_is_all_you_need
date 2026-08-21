@@ -1,0 +1,174 @@
+import torch
+import torch.nn as nn
+import math
+
+class SinusoidalPositionalEmbedding(nn.Module):
+    """
+    Injects geometric sine and cosine coordinates directly into token embeddings.
+    Allows downstream linear layers to maintain absolute sequence timeline awareness.
+    """
+    def __init__(self, d_model: int = 128, max_len: int = 5000):
+        super().__init__()
+        pe = torch.zeros(max_len, d_model)
+        position = torch.arange(0, max_len, dtype=torch.float).unsqueeze(1)
+        
+        # Calculate frequency log-space scale
+        div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-math.log(10000.0) / d_model))
+        
+        # Fill even dimensions with sine, odd dimensions with cosine waves
+        pe[:, 0::2] = torch.sin(position * div_term)
+        pe[:, 1::2] = torch.cos(position * div_term)
+        
+        # Register as buffer so it moves with the model device but isn't trained
+        self.register_buffer('pe', pe.unsqueeze(0)) 
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x shape: (batch_size, seq_len, d_model)
+        return x + self.pe[:, :x.size(1)]
+
+class CausalEMAMixer(nn.Module):
+    """
+    The main O(n) context mixer. Replaces self-attention with a physical
+    time-distance grid filtered by an exponential moving average decay factor.
+    Supports a dual-mode execution path for parallel training and O(1) inference caching.
+    """
+    def __init__(self, d_model: int = 128, decay_rate: float = 0.85):
+        super().__init__()
+        self.decay_rate = decay_rate
+        self.global_project = nn.Linear(d_model, d_model)
+        
+    def _compute_parallel_ema(self, x: torch.Tensor) -> torch.Tensor:
+        """Calculates rolling historical averages for all positions simultaneously on the GPU."""
+        batch_size, seq_len, d_model = x.shape
+        
+        # Step 1: Build the Relative Distance Grid
+        row_idx = torch.arange(seq_len, device=x.device).unsqueeze(1)
+        col_idx = torch.arange(seq_len, device=x.device).unsqueeze(0)
+        distance = row_idx - col_idx
+        
+        # Step 2: Apply Exponent Decay and Enforce Causality
+        decay_matrix = torch.pow(self.decay_rate, distance)
+        causal_mask = torch.tril(torch.ones(seq_len, seq_len, device=x.device))
+        decay_matrix = decay_matrix * causal_mask
+        
+        # Step 3: Row Normalization (Partition Function Alignment)
+        causal_avg_matrix = decay_matrix / (decay_matrix.sum(dim=-1, keepdim=True) + 1e-6)
+        
+        # Step 4: Batch Matrix Multiplication
+        running_avg = torch.bmm(causal_avg_matrix.unsqueeze(0).repeat(batch_size, 1, 1), x)
+        return running_avg
+
+    def forward(self, x: torch.Tensor, past_state: torch.Tensor = None) -> tuple[torch.Tensor, torch.Tensor]:
+        # If no past state is provided, execute Parallel Training Mode
+        if past_state is None:
+            running_avg = self._compute_parallel_ema(x)
+            new_state = None
+        else:
+            # Execute Recurrent O(1) Inference Mode using linear accumulation
+            new_state = (self.decay_rate * past_state) + x
+            running_avg = new_state
+            
+        # Apply standard scale balancing and project globally
+        running_avg = running_avg / math.sqrt(x.size(-1))
+        mixed_context = self.global_project(running_avg)
+        
+        return mixed_context, new_state
+
+class FeedForwardNetwork(nn.Module):
+    """Consolidates features by projecting them into a higher-dimensional space."""
+    def __init__(self, d_model: int = 128, expansion_factor: int = 4):
+        super().__init__()
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, d_model * expansion_factor),
+            nn.ReLU(),
+            nn.Linear(d_model * expansion_factor, d_model)
+        )
+        
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.ffn(x)
+
+class AverageIsAllYouNeedBlock(nn.Module):
+    """
+    A single stacked macro-block composing the full operational pipeline:
+    Pre-Transformation (Booster) -> Causal Context Mixing -> Dual-Stream Residuals -> FFN.
+    """
+    def __init__(self, d_model: int = 128, decay_rate: float = 0.85):
+        super().__init__()
+        self.local_linear = nn.Linear(d_model, d_model)
+        self.mixer = CausalEMAMixer(d_model=d_model, decay_rate=decay_rate)
+        self.ffn = FeedForwardNetwork(d_model=d_model)
+        
+        self.ln1 = nn.LayerNorm(d_model)
+        self.ln2 = nn.LayerNorm(d_model)
+        
+    def forward(self, x: torch.Tensor, past_state: torch.Tensor = None) -> tuple[torch.Tensor, torch.Tensor]:
+        # Stream 1: Local Pre-Transformation Signal Booster + LayerNorm1 Residual
+        local_features = self.local_linear(x)
+        transformed_seq = self.ln1(x + local_features)
+        
+        # Stream 2: Causal Context Mixing Pass
+        mixed_context, new_state = self.mixer(transformed_seq, past_state=past_state)
+        
+        # Merge Streams: Dual-Stream Broadcast Addition + LayerNorm2 Residual
+        context_aware_seq = self.ln2(transformed_seq + mixed_context)
+        
+        # Final Compilation Pass
+        output = self.ffn(context_aware_seq)
+        return output, new_state
+
+class AIAYNLanguageModel(nn.Module):
+    """
+    The completed Language Model wrapper orchestrating multi-layer block stacks,
+    embeddings, position anchors, and vocabulary token projection heads.
+    """
+    def __init__(self, vocab_size: int, d_model: int = 128, num_layers: int = 4, decay_rate: float = 0.85):
+        super().__init__()
+        self.embedding = nn.Embedding(vocab_size, d_model)
+        self.pos_embedding = SinusoidalPositionalEmbedding(d_model)
+        
+        # Stack modular architecture blocks
+        self.layers = nn.ModuleList([
+            AverageIsAllYouNeedBlock(d_model=d_model, decay_rate=decay_rate) 
+            for _ in range(num_layers)
+        ])
+        
+        self.output_head = nn.Linear(d_model, vocab_size)
+        
+    def forward(self, x: torch.Tensor, past_states: list[torch.Tensor] = None) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        # 1. Continuous Embedding Space Translation
+        x = self.embedding(x)
+        
+        # 2. Inject Sinusoidal Time Anchors (Only if running batch training mode)
+        if past_states is None:
+            x = self.pos_embedding(x)
+            past_states = [None] * len(self.layers)
+            
+        new_states = []
+        
+        # 3. Step Layer-by-Layer through Modular Blocks
+        for layer, past_layer_state in zip(self.layers, past_states):
+            x, layer_state = layer(x, past_state=past_layer_state)
+            new_states.append(layer_state)
+            
+        # 4. Map back to vocabulary probabilities
+        logits = self.output_head(x)
+        return logits, new_states
+
+if __name__ == "__main__":
+    # Test Parameters
+    V_SIZE = 50       # Vocabulary dimensions
+    B_SIZE = 4        # Batch length
+    S_LEN = 64        # Input Sequence length
+    D_MOD = 128       # Hidden layer dimensions
+    
+    # Initialize your model
+    model = AIAYNLanguageModel(vocab_size=V_SIZE, d_model=D_MOD, num_layers=4)
+    
+    # Simulate artificial text batch inputs
+    mock_batch = torch.randint(0, V_SIZE, (B_SIZE, S_LEN))
+    
+    # Parallel training pass execution
+    logits, _ = model(mock_batch)
+    print(f"Parallel Training Output Matrix Shape: {logits.shape}") 
+    # Confirms expected shape output: torch.Size([4, 64, 50]) -> [Batch, Seq_Len, Vocab]
+    
